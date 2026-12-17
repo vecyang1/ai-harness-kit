@@ -12,6 +12,7 @@ disable = [
   "skills",
   "antigravity_cli",
   "claude_code",
+  "containers",
   "self_update",
   "system",
 ]

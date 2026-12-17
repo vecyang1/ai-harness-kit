@@ -13,23 +13,67 @@ from typing import Any, Callable
 TOKEN_ENV_KEY = "OP_SERVICE_ACCOUNT_TOKEN"
 
 
-def _read_token_from_keychain(service: str, account: str) -> str | None:
+def _read_token_via_keyring(service: str, account: str) -> str | None:
+    """Read token via non-interactive Python keyring backend if available."""
+    try:
+        import keyring  # type: ignore[import-not-found]
+
+        val = keyring.get_password(service, account)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    except Exception:
+        pass
+    for py_cand in ("/usr/local/bin/python3.12", "/opt/homebrew/bin/python3.12"):
+        if not (os.path.isfile(py_cand) and os.access(py_cand, os.X_OK)):
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    py_cand,
+                    "-c",
+                    "import keyring, sys; print(keyring.get_password(sys.argv[1], sys.argv[2]) or '')",
+                    service,
+                    account,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return None
+
+
+def _read_token_from_keychain(service: str, account: str, *, allow_security_cli: bool = False) -> str | None:
     if platform.system() != "Darwin":
+        return None
+    token = _read_token_via_keyring(service, account)
+    if token:
+        return token
+    if not allow_security_cli:
         return None
     security_bin = shutil.which("security")
     if not security_bin:
         return None
-    proc = subprocess.run(
-        [security_bin, "find-generic-password", "-s", service, "-a", account, "-w"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+    try:
+        proc = subprocess.run(
+            [security_bin, "find-generic-password", "-s", service, "-a", account, "-w"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if proc.returncode != 0:
         return None
-    token = proc.stdout.strip()
-    return token or None
+    val = proc.stdout.strip()
+    return val or None
 
 
 def _resolve_op_token(config: dict[str, Any]) -> tuple[str | None, str]:
@@ -42,10 +86,11 @@ def _resolve_op_token(config: dict[str, Any]) -> tuple[str | None, str]:
     if not isinstance(op_cfg, dict):
         op_cfg = {}
 
+    allow_sec = bool(op_cfg.get("allow_security_cli", False))
     service = str(op_cfg.get("keychain_service", "")).strip()
     account = str(op_cfg.get("keychain_account", "")).strip()
     if service and account:
-        token = _read_token_from_keychain(service, account)
+        token = _read_token_from_keychain(service, account, allow_security_cli=allow_sec)
         if token:
             return token, "keychain"
 
