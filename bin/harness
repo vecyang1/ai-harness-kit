@@ -955,7 +955,9 @@ def run_schedule(action: str, *, dry_run: bool = False) -> tuple[int, dict[str, 
     if not Path(harness_bin).exists():
         harness_bin = str(kit_dir / "bin" / "harness")
 
+    python_bin = "/usr/local/bin/python3" if os.path.isfile("/usr/local/bin/python3") else sys.executable
     variables = {
+        "PYTHON_BIN": python_bin,
         "HARNESS_BIN": harness_bin,
         "STATE_DIR": str(state_dir),
         "LOG_DIR": str(logs_dir),
