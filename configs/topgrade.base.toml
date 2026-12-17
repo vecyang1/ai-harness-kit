@@ -4,8 +4,9 @@
 
 [misc]
 assume_yes = true
-no_retry = true
-no_self_update = true
+ask_retry = false
+auto_retry = 0
+allow_root = true
 cleanup = false
 disable = [
   "skills",
