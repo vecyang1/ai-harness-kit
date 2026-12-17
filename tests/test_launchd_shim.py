@@ -61,3 +61,29 @@ def test_run_job_spec_failure_records_nonzero_receipt(tmp_path: Path) -> None:
 def test_run_job_spec_missing_returns_2(tmp_path: Path) -> None:
     rc = run_job_spec("com.example.missing", specs_dir=tmp_path, receipts_dir=tmp_path)
     assert rc == 2
+
+
+def test_run_job_spec_preserves_empty_string_arg(tmp_path: Path) -> None:
+    specs_dir = tmp_path / "specs"
+    receipts_dir = tmp_path / "receipts"
+    specs_dir.mkdir()
+    out_file = tmp_path / "args.json"
+    spec = {
+        "label": "com.example.emptyarg",
+        "argv": [
+            sys.executable,
+            "-c",
+            "import json, sys; open(sys.argv[1], 'w').write(json.dumps(sys.argv[2:]))",
+            str(out_file),
+            "--email",
+            "",
+            "--flag",
+        ],
+        "keepalive": False,
+        "record_receipt": True,
+    }
+    (specs_dir / "com.example.emptyarg.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    rc = run_job_spec("com.example.emptyarg", specs_dir=specs_dir, receipts_dir=receipts_dir)
+    assert rc == 0
+    assert json.loads(out_file.read_text(encoding="utf-8")) == ["--email", "", "--flag"]

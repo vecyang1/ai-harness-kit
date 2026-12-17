@@ -64,7 +64,7 @@ def run_job_spec(
         sys.stderr.write(f"[harness run-job] Invalid spec JSON {spec_path}: {exc}\n")
         return 2
 
-    argv = [str(x) for x in (spec.get("argv") or []) if str(x)]
+    argv = [str(x) for x in (spec.get("argv") or []) if x is not None]
     if not argv:
         sys.stderr.write(f"[harness run-job] Empty argv in {spec_path}\n")
         return 2
