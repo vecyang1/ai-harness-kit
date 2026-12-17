@@ -667,7 +667,7 @@ def run_upgrade(
                         "topgrade binary not installed; skipped",
                     )
                 else:
-                    cmd = [topgrade_bin, "--config", str(rendered_tg), "--yes", "--no-retry"]
+                    cmd = [topgrade_bin, "--config", str(rendered_tg), "--yes", "--no-ask-retry"]
                     if dry_run:
                         cmd.append("--dry-run")
                     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
@@ -755,17 +755,27 @@ def run_upgrade(
                 skills_cfg = overlay_cfg.get("skills", {})
                 if isinstance(skills_cfg, dict) and skills_cfg.get("source") and skills_cfg.get("targets"):
                     src = _expand_path(str(skills_cfg["source"]))
-                    tgts = [_expand_path(str(t)) for t in skills_cfg["targets"]]
-                    res = sync_skills(src, tgts, dry_run=dry_run)
-                    rc = 0 if res["status"] in {"ok", "warn"} else 1
-                    _record(
-                        "skills_sync",
-                        res["status"],
-                        rc,
-                        int((time.monotonic() - t0) * 1000),
-                        f"synced={res['synced']} unchanged={res['unchanged']} repaired={res['repaired']}",
-                        res,
-                    )
+                    if not src.exists():
+                        _record(
+                            "skills_sync",
+                            "skipped",
+                            0,
+                            int((time.monotonic() - t0) * 1000),
+                            f"Skills source directory not present on this host ({src}); skipped",
+                        )
+                    else:
+                        tgts = [_expand_path(str(t)) for t in skills_cfg["targets"]]
+                        conflict_policy = str(skills_cfg.get("conflict_policy", "warn"))
+                        res = sync_skills(src, tgts, dry_run=dry_run, conflict_policy=conflict_policy)
+                        rc = 0 if res["status"] in {"ok", "warn"} else 1
+                        _record(
+                            "skills_sync",
+                            res["status"],
+                            rc,
+                            int((time.monotonic() - t0) * 1000),
+                            f"synced={res['synced']} unchanged={res['unchanged']} repaired={res['repaired']} conflicts={len(res['conflicts'])}",
+                            res,
+                        )
                 else:
                     _record(
                         "skills_sync",
@@ -1169,7 +1179,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ensure_runtime_path() -> None:
+    if os.environ.get("HARNESS_PRESERVE_PATH", "").strip() == "1":
+        return
+    home = Path(os.environ.get("HARNESS_HOME") or Path.home()).expanduser()
+    cur_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for extra in (str(home / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"):
+        if extra not in cur_parts and os.path.isdir(extra):
+            cur_parts.append(extra)
+    os.environ["PATH"] = os.pathsep.join(cur_parts)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_runtime_path()
     parser = build_parser()
     args = parser.parse_args(argv)
 

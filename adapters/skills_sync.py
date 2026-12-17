@@ -52,6 +52,7 @@ def sync_skills(
     target_dirs: list[Path],
     *,
     dry_run: bool = False,
+    conflict_policy: str = "fail",
 ) -> dict[str, Any]:
     """Sync skill directories from one canonical physical source to targets.
 
@@ -147,8 +148,10 @@ def sync_skills(
                 if not dry_run:
                     os.symlink(src_resolved, dst)
 
-    if result["errors"] or result["conflicts"]:
+    if result["errors"]:
         result["status"] = "failed"
+    elif result["conflicts"]:
+        result["status"] = "warn" if conflict_policy == "warn" else "failed"
     elif result["broken"] and dry_run:
         result["status"] = "warn"
 
