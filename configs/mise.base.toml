@@ -1,0 +1,13 @@
+# Base mise configuration for ai-harness-kit.
+# Provides deterministic cross-platform baseline tooling across macOS and Linux.
+
+[tools]
+node = "lts"
+python = "3.12"
+ripgrep = "latest"
+jq = "latest"
+fd = "latest"
+
+[settings]
+experimental = false
+auto_install = false

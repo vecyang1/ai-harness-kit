@@ -1,0 +1,11 @@
+# LaunchAgent whitelist inspected by `harness doctor`.
+# Any *updater*.plist outside this list triggers a FAIL.
+
+[launchd]
+allowed_labels = [
+  "com.ai-harness.daily",
+]
+allowed_prefixes = [
+  "com.apple.",
+]
+allowed_updater_plists = []

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run AI Harness daily upgrade at 03:30 local time
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=false
+Unit=ai-harness-upgrade.service
+
+[Install]
+WantedBy=timers.target

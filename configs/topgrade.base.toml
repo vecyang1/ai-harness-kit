@@ -1,0 +1,26 @@
+# Base topgrade configuration for ai-harness-kit.
+# harness upgrade enforces that "skills", "antigravity_cli", and "claude_code"
+# always remain disabled, even when merged with an overlay config.
+
+[misc]
+assume_yes = true
+no_retry = true
+no_self_update = true
+cleanup = false
+disable = [
+  "skills",
+  "antigravity_cli",
+  "claude_code",
+  "self_update",
+  "system",
+]
+
+[brew]
+greedy_cask = false
+autoremove = false
+
+[npm]
+use_sudo = false
+
+[firmware]
+upgrade = false

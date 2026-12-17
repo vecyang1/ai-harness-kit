@@ -1,0 +1,25 @@
+# macOS Homebrew formulae and casks.
+
+[[formulae]]
+name = "chezmoi"
+package = "chezmoi"
+
+[[formulae]]
+name = "mise"
+package = "mise"
+
+[[formulae]]
+name = "topgrade"
+package = "topgrade"
+
+[[formulae]]
+name = "gh"
+package = "gh"
+
+[[formulae]]
+name = "jq"
+package = "jq"
+
+[[formulae]]
+name = "ripgrep"
+package = "ripgrep"

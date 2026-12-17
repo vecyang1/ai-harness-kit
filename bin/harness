@@ -1,0 +1,1233 @@
+#!/usr/bin/env python3
+"""ai-harness-kit CLI: deterministic cross-platform AI harness manager."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import fnmatch
+import json
+import os
+import platform
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+# Ensure kit root is importable regardless of symlink invocation path.
+KIT_ROOT = Path(__file__).resolve().parent.parent
+if str(KIT_ROOT) not in sys.path:
+    sys.path.insert(0, str(KIT_ROOT))
+
+from adapters.chezmoi_1p import apply_chezmoi
+from adapters.claude_app_mirror import mirror_claude_app
+from adapters.gh_dmg import sync_gh_dmg_apps
+from adapters.patched_cli import run_patched_clis
+from adapters.report_html import write_report_html
+from adapters.skills_sync import check_skills_links, sync_skills
+from adapters.toml_compat import dump_toml, format_toml_value, load_file
+
+MANDATORY_TOPGRADE_DISABLES = ("skills", "antigravity_cli", "claude_code")
+SHADOW_WATCH_BINS = ("opencode", "claude", "codex", "node", "python3")
+KNOWN_STALE_SHADOW_DIRS = (
+    ".opencode/bin",
+    ".claude/local",
+)
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: str) -> dt.datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _paths() -> dict[str, Path]:
+    home = Path(os.environ.get("HARNESS_HOME") or Path.home()).expanduser()
+    config_dir = Path(os.environ.get("HARNESS_CONFIG_DIR") or (home / ".config" / "ai-harness")).expanduser()
+    state_dir = Path(os.environ.get("HARNESS_STATE_DIR") or (home / ".local" / "state" / "ai-harness")).expanduser()
+    kit_dir = Path(os.environ.get("HARNESS_KIT_DIR") or KIT_ROOT).expanduser()
+    machine_json = config_dir / "machine.json"
+    overlay_env = os.environ.get("HARNESS_OVERLAY_DIR", "").strip()
+    overlay_dir = Path(overlay_env).expanduser() if overlay_env else (home / ".local" / "share" / "ai-harness" / "overlay")
+    if not overlay_env and machine_json.is_file():
+        try:
+            meta = json.loads(machine_json.read_text(encoding="utf-8"))
+            if isinstance(meta.get("overlay_dir"), str) and meta["overlay_dir"]:
+                overlay_dir = Path(meta["overlay_dir"]).expanduser()
+        except Exception:
+            pass
+    return {
+        "home": home,
+        "config_dir": config_dir,
+        "state_dir": state_dir,
+        "logs_dir": state_dir / "logs",
+        "receipts_dir": state_dir / "receipts",
+        "kit_dir": kit_dir,
+        "overlay_dir": overlay_dir,
+        "machine_json": machine_json,
+    }
+
+
+def _load_overlay_config(overlay_dir: Path) -> dict[str, Any]:
+    cfg_path = overlay_dir / "config.toml"
+    if cfg_path.is_file():
+        try:
+            return load_file(cfg_path)
+        except Exception:
+            return {}
+    return {}
+
+
+def _detect_profile(explicit: str | None, paths: dict[str, Path]) -> str:
+    if explicit:
+        return explicit
+    env_p = os.environ.get("HARNESS_PROFILE", "").strip()
+    if env_p:
+        return env_p
+    if paths["machine_json"].is_file():
+        try:
+            meta = json.loads(paths["machine_json"].read_text(encoding="utf-8"))
+            if isinstance(meta.get("profile"), str) and meta["profile"]:
+                return meta["profile"]
+        except Exception:
+            pass
+    return "mac-primary" if platform.system() == "Darwin" else "linux-vps"
+
+
+# ---------------------------------------------------------------------------
+# Doctor checks
+# ---------------------------------------------------------------------------
+
+
+def _check_git_rebase_locks(plat: str) -> dict[str, Any]:
+    if plat != "darwin":
+        return {"name": "git_rebase_locks", "status": "PASS", "summary": "Not applicable on non-macOS host", "locks": []}
+    brew_prefix = Path(os.environ.get("HARNESS_HOMEBREW_PREFIX", "/opt/homebrew"))
+    locks: list[str] = []
+    candidates = [brew_prefix / ".git" / "rebase-merge"]
+    taps_dir = brew_prefix / "Library" / "Taps"
+    if taps_dir.is_dir():
+        for tap_rebase in sorted(taps_dir.glob("*/*/.git/rebase-merge")):
+            candidates.append(tap_rebase)
+    for cand in candidates:
+        if cand.exists():
+            locks.append(str(cand))
+    if locks:
+        return {
+            "name": "git_rebase_locks",
+            "status": "FAIL",
+            "summary": f"Stuck Homebrew git rebase detected ({len(locks)} lock(s))",
+            "locks": locks,
+        }
+    return {"name": "git_rebase_locks", "status": "PASS", "summary": "No stuck Homebrew rebase locks", "locks": []}
+
+
+def _find_all_in_path(binary: str, path_value: str) -> list[str]:
+    found: list[str] = []
+    seen_real: set[str] = set()
+    for raw_dir in path_value.split(os.pathsep):
+        if not raw_dir:
+            continue
+        cand = Path(raw_dir) / binary
+        if cand.is_file() and os.access(cand, os.X_OK):
+            real = os.path.realpath(str(cand))
+            if real not in seen_real:
+                seen_real.add(real)
+                found.append(str(cand))
+    return found
+
+
+def _check_path_shadow(home: Path) -> dict[str, Any]:
+    path_value = os.environ.get("PATH", "")
+    shadows: list[dict[str, Any]] = []
+    stale_prefixes = [str(home / rel) for rel in KNOWN_STALE_SHADOW_DIRS]
+
+    for binary in SHADOW_WATCH_BINS:
+        hits = _find_all_in_path(binary, path_value)
+        if len(hits) < 2:
+            continue
+        first = hits[0]
+        brew_hit = next((h for h in hits[1:] if h.startswith("/opt/homebrew/") or h.startswith("/usr/local/bin/")), None)
+        is_known_stale = any(first.startswith(prefix) for prefix in stale_prefixes)
+        if is_known_stale and brew_hit:
+            shadows.append(
+                {
+                    "binary": binary,
+                    "active": first,
+                    "shadowed": brew_hit,
+                    "severity": "FAIL",
+                }
+            )
+        elif binary == "opencode" and brew_hit and first != brew_hit:
+            shadows.append(
+                {
+                    "binary": binary,
+                    "active": first,
+                    "shadowed": brew_hit,
+                    "severity": "WARN",
+                }
+            )
+
+    if any(s["severity"] == "FAIL" for s in shadows):
+        return {
+            "name": "path_shadow",
+            "status": "FAIL",
+            "summary": f"Stale PATH shadow detected for {', '.join(s['binary'] for s in shadows)}",
+            "shadows": shadows,
+        }
+    if shadows:
+        return {
+            "name": "path_shadow",
+            "status": "WARN",
+            "summary": f"Potential PATH shadow for {', '.join(s['binary'] for s in shadows)}",
+            "shadows": shadows,
+        }
+    return {"name": "path_shadow", "status": "PASS", "summary": "No stale PATH shadows detected", "shadows": []}
+
+
+def _check_core_tools(plat: str, profile: str, *, strict: bool) -> dict[str, Any]:
+    required = ["git", "python3", "chezmoi", "mise"]
+    optional = ["topgrade"] if plat != "darwin" else []
+    if plat == "darwin":
+        required.extend(["brew", "topgrade"])
+    elif profile == "minimal-cli":
+        required = ["git", "python3"]
+        optional = ["chezmoi", "mise", "topgrade"]
+
+    present: dict[str, str] = {}
+    missing_req: list[str] = []
+    missing_opt: list[str] = []
+
+    for tool in required:
+        resolved = shutil.which(tool)
+        if resolved:
+            present[tool] = resolved
+        else:
+            missing_req.append(tool)
+
+    for tool in optional:
+        resolved = shutil.which(tool)
+        if resolved:
+            present[tool] = resolved
+        else:
+            missing_opt.append(tool)
+
+    if missing_req:
+        return {
+            "name": "core_tools",
+            "status": "FAIL",
+            "summary": f"Missing required core tool(s): {', '.join(missing_req)}",
+            "present": present,
+            "missing_required": missing_req,
+            "missing_optional": missing_opt,
+        }
+    if missing_opt:
+        status = "FAIL" if strict else "WARN"
+        return {
+            "name": "core_tools",
+            "status": status,
+            "summary": f"Missing optional tool(s): {', '.join(missing_opt)}",
+            "present": present,
+            "missing_required": [],
+            "missing_optional": missing_opt,
+        }
+    return {
+        "name": "core_tools",
+        "status": "PASS",
+        "summary": f"All {len(present)} core tools available",
+        "present": present,
+        "missing_required": [],
+        "missing_optional": [],
+    }
+
+
+def _plist_contains_documents(plist_data: dict[str, Any]) -> bool:
+    fields: list[str] = []
+    for key in ("Program", "WorkingDirectory", "StandardOutPath", "StandardErrorPath"):
+        val = plist_data.get(key)
+        if isinstance(val, str):
+            fields.append(val)
+    prog_args = plist_data.get("ProgramArguments")
+    if isinstance(prog_args, list):
+        fields.extend(str(a) for a in prog_args)
+    return any("/Documents/" in f or f.endswith("/Documents") for f in fields)
+
+
+def _check_launchd_health(plat: str, home: Path, overlay_dir: Path) -> dict[str, Any]:
+    if plat != "darwin":
+        return {"name": "launchd_health", "status": "PASS", "summary": "Not applicable on non-macOS host"}
+
+    rc78_jobs: list[str] = []
+    skip_launchctl = os.environ.get("HARNESS_SKIP_LAUNCHCTL", "") == "1"
+    launchctl = shutil.which("launchctl")
+    if launchctl and not skip_launchctl:
+        proc = subprocess.run([launchctl, "list"], capture_output=True, text=True, check=False, timeout=15)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines()[1:]:
+                parts = line.split("\t")
+                if len(parts) >= 3 and parts[1].strip() == "78":
+                    rc78_jobs.append(parts[2].strip())
+
+    whitelist_path = overlay_dir / "manifests" / "hooks-whitelist.toml"
+    allowed_labels: set[str] = {"com.ai-harness.daily"}
+    allowed_prefixes: list[str] = []
+    allowed_updater_plists: set[str] = set()
+    if whitelist_path.is_file():
+        try:
+            wl = load_file(whitelist_path)
+            ld = wl.get("launchd", wl)
+            allowed_labels.update(str(x) for x in ld.get("allowed_labels", []))
+            allowed_prefixes.extend(str(x) for x in ld.get("allowed_prefixes", []))
+            allowed_updater_plists.update(str(x) for x in ld.get("allowed_updater_plists", []))
+        except Exception:
+            pass
+
+    agents_dir = Path(os.environ.get("HARNESS_LAUNCHAGENTS_DIR") or (home / "Library" / "LaunchAgents"))
+    wild_updaters: list[str] = []
+    documents_plists: list[str] = []
+
+    if agents_dir.is_dir():
+        for plist_file in sorted(agents_dir.glob("*.plist")):
+            fname = plist_file.name
+            label = plist_file.stem
+            try:
+                with plist_file.open("rb") as handle:
+                    pdata = plistlib.load(handle)
+                if isinstance(pdata.get("Label"), str):
+                    label = pdata["Label"]
+                if _plist_contains_documents(pdata):
+                    documents_plists.append(fname)
+            except Exception:
+                pass
+
+            if fnmatch.fnmatch(fname.lower(), "*updater*.plist"):
+                whitelisted = (
+                    label in allowed_labels
+                    or fname in allowed_updater_plists
+                    or any(label.startswith(p) for p in allowed_prefixes)
+                )
+                if not whitelisted:
+                    wild_updaters.append(fname)
+
+    issues: list[str] = []
+    if rc78_jobs:
+        issues.append(f"{len(rc78_jobs)} launchctl rc=78 job(s)")
+    if wild_updaters:
+        issues.append(f"{len(wild_updaters)} unwhitelisted updater plist(s)")
+    if documents_plists:
+        issues.append(f"{len(documents_plists)} plist(s) referencing /Documents/")
+
+    return {
+        "name": "launchd_health",
+        "status": "FAIL" if issues else "PASS",
+        "summary": "; ".join(issues) if issues else "LaunchAgents healthy (0 rc=78, 0 wild updaters, 0 /Documents/ refs)",
+        "rc78_count": len(rc78_jobs),
+        "rc78_jobs": rc78_jobs,
+        "wild_updaters": wild_updaters,
+        "documents_plists": documents_plists,
+    }
+
+
+def _expand_path(raw: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(raw)))
+
+
+def _default_skills_dirs(home: Path, overlay_cfg: dict[str, Any]) -> list[Path]:
+    env_dirs = os.environ.get("HARNESS_SKILLS_DIRS", "").strip()
+    if env_dirs:
+        return [_expand_path(p) for p in env_dirs.split(os.pathsep) if p.strip()]
+    skills_cfg = overlay_cfg.get("skills", {})
+    if isinstance(skills_cfg, dict):
+        dirs: list[Path] = []
+        src = skills_cfg.get("source")
+        if isinstance(src, str) and src:
+            dirs.append(_expand_path(src))
+        for t in skills_cfg.get("targets", []) or []:
+            dirs.append(_expand_path(str(t)))
+        if dirs:
+            return dirs
+    return [
+        home / ".agents" / "skills",
+        home / ".claude" / "skills",
+        home / ".gemini" / "antigravity" / "skills",
+        home / ".codex" / "skills",
+    ]
+
+
+def _check_skills_links(home: Path, overlay_cfg: dict[str, Any]) -> dict[str, Any]:
+    dirs = _default_skills_dirs(home, overlay_cfg)
+    res = check_skills_links(dirs)
+    if res["broken_count"] > 0:
+        summary = f"Found {res['broken_count']} broken skill symlink(s)"
+    else:
+        summary = f"Scanned {len(res['scanned_dirs'])} skill dir(s), 0 broken symlinks"
+    return {
+        "name": "skills_links",
+        "status": res["status"],
+        "summary": summary,
+        **res,
+    }
+
+
+def _check_external_receipts(receipts_dir: Path, *, strict: bool) -> dict[str, Any]:
+    if not receipts_dir.is_dir():
+        return {
+            "name": "external_receipts",
+            "status": "PASS",
+            "summary": "No external receipts registered",
+            "receipts": [],
+        }
+
+    files = sorted(receipts_dir.glob("*.json"))
+    if not files:
+        return {
+            "name": "external_receipts",
+            "status": "PASS",
+            "summary": "No external receipts registered",
+            "receipts": [],
+        }
+
+    now = dt.datetime.now(dt.timezone.utc)
+    entries: list[dict[str, Any]] = []
+    worst = "PASS"
+
+    def _bump(level: str) -> None:
+        nonlocal worst
+        order = {"PASS": 0, "WARN": 1, "FAIL": 2}
+        if order[level] > order[worst]:
+            worst = level
+
+    for rfile in files:
+        try:
+            payload = json.loads(rfile.read_text(encoding="utf-8"))
+        except Exception as exc:
+            _bump("FAIL")
+            entries.append({"lane": rfile.stem, "status": "FAIL", "reason": f"Invalid JSON: {exc}"})
+            continue
+
+        lane = str(payload.get("lane") or rfile.stem)
+        exit_code = int(payload.get("exit_code", 1))
+        max_age_hours = float(payload.get("max_age_hours", 36))
+        finished_raw = str(payload.get("finished_at", ""))
+        finished_dt = _parse_iso_utc(finished_raw)
+        age_hours: float | None = None
+        if finished_dt is not None:
+            age_hours = round((now - finished_dt).total_seconds() / 3600.0, 2)
+
+        item_status = "PASS"
+        reason = str(payload.get("summary", "ok"))
+        if exit_code != 0:
+            item_status = "FAIL"
+            reason = f"exit_code={exit_code} ({reason})"
+        elif age_hours is None:
+            item_status = "WARN" if not strict else "FAIL"
+            reason = "missing or invalid finished_at timestamp"
+        elif age_hours > max_age_hours * 2:
+            item_status = "FAIL"
+            reason = f"stale ({age_hours}h > 2x {max_age_hours}h)"
+        elif age_hours > max_age_hours:
+            item_status = "FAIL" if strict else "WARN"
+            reason = f"stale ({age_hours}h > {max_age_hours}h)"
+
+        _bump(item_status)
+        entries.append(
+            {
+                "lane": lane,
+                "status": item_status,
+                "exit_code": exit_code,
+                "age_hours": age_hours,
+                "max_age_hours": max_age_hours,
+                "finished_at": finished_raw,
+                "summary": reason,
+            }
+        )
+
+    fail_n = sum(1 for e in entries if e["status"] == "FAIL")
+    warn_n = sum(1 for e in entries if e["status"] == "WARN")
+    summary = f"{len(entries)} receipt(s): {fail_n} fail, {warn_n} warn"
+    return {
+        "name": "external_receipts",
+        "status": worst,
+        "summary": summary,
+        "receipts": entries,
+    }
+
+
+def run_doctor(
+    *,
+    profile: str | None = None,
+    strict: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    paths = _paths()
+    plat = platform.system().lower()
+    resolved_profile = _detect_profile(profile, paths)
+    overlay_cfg = _load_overlay_config(paths["overlay_dir"])
+
+    checks = [
+        _check_git_rebase_locks(plat),
+        _check_path_shadow(paths["home"]),
+        _check_core_tools(plat, resolved_profile, strict=strict),
+        _check_launchd_health(plat, paths["home"], paths["overlay_dir"]),
+        _check_skills_links(paths["home"], overlay_cfg),
+        _check_external_receipts(paths["receipts_dir"], strict=strict),
+    ]
+
+    statuses = {c["status"] for c in checks}
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "FAIL" if strict else "WARN"
+    else:
+        overall = "PASS"
+
+    report = {
+        "checked_at": _utc_now(),
+        "platform": plat,
+        "profile": resolved_profile,
+        "strict": strict,
+        "status": overall,
+        "checks": checks,
+    }
+    exit_code = 1 if overall == "FAIL" else 0
+    return exit_code, report
+
+
+# ---------------------------------------------------------------------------
+# Upgrade orchestration + anti-fake-green contract
+# ---------------------------------------------------------------------------
+
+
+def merge_topgrade_config(base_path: Path, overlay_path: Path | None) -> dict[str, Any]:
+    merged = load_file(base_path) if base_path.is_file() else {}
+    if overlay_path is not None and overlay_path.is_file():
+        over = load_file(overlay_path)
+        for sec, val in over.items():
+            if isinstance(val, dict) and isinstance(merged.get(sec), dict):
+                merged[sec].update(val)
+            else:
+                merged[sec] = val
+
+    misc = merged.setdefault("misc", {})
+    if not isinstance(misc, dict):
+        misc = {}
+        merged["misc"] = misc
+    existing_disable = [str(x) for x in misc.get("disable", []) or []]
+    for mandatory in MANDATORY_TOPGRADE_DISABLES:
+        if mandatory not in existing_disable:
+            existing_disable.append(mandatory)
+    misc["disable"] = existing_disable
+    return merged
+
+
+def _send_failure_webhook(webhook_url: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    body = json.dumps(
+        {
+            "event": "ai-harness-upgrade-failed",
+            "run_id": payload["run_id"],
+            "status": payload["status"],
+            "failed_steps": payload["failed_steps"],
+            "finished_at": payload["finished_at"],
+            "report_html": payload.get("report_html"),
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "ai-harness-kit/0.1"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_upgrade(
+    *,
+    dry_run: bool = False,
+    inject_fail: str | None = None,
+    skip_topgrade: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    paths = _paths()
+    state_dir = paths["state_dir"]
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "upgrade.lock"
+
+    lock_file = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return 1, {
+            "status": "failed",
+            "reason": f"Another harness upgrade instance holds {lock_path}",
+            "failed_steps": ["lock"],
+        }
+
+    run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    started_at = _utc_now()
+    steps: list[dict[str, Any]] = []
+    plat = platform.system().lower()
+    overlay_dir = paths["overlay_dir"]
+    overlay_cfg = _load_overlay_config(overlay_dir)
+
+    def _record(name: str, status: str, exit_code: int, duration_ms: int, summary: str, detail: Any = None) -> None:
+        entry: dict[str, Any] = {
+            "name": name,
+            "status": status,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "summary": summary,
+        }
+        if detail is not None:
+            entry["detail"] = detail
+        steps.append(entry)
+
+    try:
+        # Step 1: preflight
+        t0 = time.monotonic()
+        if inject_fail == "preflight":
+            _record("preflight", "failed", 1, int((time.monotonic() - t0) * 1000), "Injected failure (preflight)")
+            preflight_blocked = True
+        else:
+            rebase = _check_git_rebase_locks(plat)
+            shadow = _check_path_shadow(paths["home"])
+            if rebase["status"] == "FAIL":
+                _record(
+                    "preflight",
+                    "failed",
+                    1,
+                    int((time.monotonic() - t0) * 1000),
+                    f"Blocked on stuck rebase: {rebase['summary']}",
+                    {"rebase": rebase, "shadow": shadow},
+                )
+                preflight_blocked = True
+            elif shadow["status"] == "FAIL":
+                _record(
+                    "preflight",
+                    "failed",
+                    1,
+                    int((time.monotonic() - t0) * 1000),
+                    f"Blocked on PATH shadow: {shadow['summary']}",
+                    {"rebase": rebase, "shadow": shadow},
+                )
+                preflight_blocked = True
+            else:
+                _record(
+                    "preflight",
+                    "ok",
+                    0,
+                    int((time.monotonic() - t0) * 1000),
+                    "Preflight clean",
+                    {"rebase": rebase["status"], "shadow": shadow["status"]},
+                )
+                preflight_blocked = False
+
+        if not preflight_blocked:
+            # Step 2: topgrade
+            t0 = time.monotonic()
+            if inject_fail == "topgrade":
+                _record("topgrade", "failed", 1, int((time.monotonic() - t0) * 1000), "Injected failure (topgrade)")
+            elif skip_topgrade:
+                _record("topgrade", "skipped", 0, int((time.monotonic() - t0) * 1000), "Skipped via --skip-topgrade")
+            else:
+                base_tg = paths["kit_dir"] / "configs" / "topgrade.base.toml"
+                over_tg = overlay_dir / "configs" / "topgrade.overlay.toml"
+                merged_tg = merge_topgrade_config(base_tg, over_tg if over_tg.is_file() else None)
+                rendered_tg = state_dir / "topgrade.rendered.toml"
+                rendered_tg.write_text(dump_toml(merged_tg), encoding="utf-8")
+
+                topgrade_bin = shutil.which("topgrade")
+                if not topgrade_bin:
+                    _record(
+                        "topgrade",
+                        "skipped",
+                        0,
+                        int((time.monotonic() - t0) * 1000),
+                        "topgrade binary not installed; skipped",
+                    )
+                else:
+                    cmd = [topgrade_bin, "--config", str(rendered_tg), "--yes", "--no-retry"]
+                    if dry_run:
+                        cmd.append("--dry-run")
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+                    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                    st = "ok" if proc.returncode == 0 else "failed"
+                    summary = "topgrade completed" if proc.returncode == 0 else f"topgrade exited {proc.returncode}"
+                    _record("topgrade", st, proc.returncode, int((time.monotonic() - t0) * 1000), summary, out[-1200:])
+
+            # Step 3a: gh_dmg (macOS)
+            t0 = time.monotonic()
+            if inject_fail == "gh_dmg":
+                _record("gh_dmg", "failed", 1, int((time.monotonic() - t0) * 1000), "Injected failure (gh_dmg)")
+            elif plat != "darwin":
+                _record("gh_dmg", "skipped", 0, int((time.monotonic() - t0) * 1000), "macOS-only adapter")
+            else:
+                dmg_manifest = overlay_dir / "manifests" / "gh_dmg.toml"
+                res = sync_gh_dmg_apps(dmg_manifest, state_dir, dry_run=dry_run)
+                rc = 0 if res["status"] in {"ok", "skipped"} else 1
+                _record(
+                    "gh_dmg",
+                    res["status"],
+                    rc,
+                    int((time.monotonic() - t0) * 1000),
+                    res.get("reason") or f"{len(res.get('apps', []))} DMG app(s) processed",
+                    res,
+                )
+
+            # Step 3b: claude_app_mirror (macOS)
+            t0 = time.monotonic()
+            if inject_fail == "claude_app_mirror":
+                _record(
+                    "claude_app_mirror",
+                    "failed",
+                    1,
+                    int((time.monotonic() - t0) * 1000),
+                    "Injected failure (claude_app_mirror)",
+                )
+            elif plat != "darwin":
+                _record("claude_app_mirror", "skipped", 0, int((time.monotonic() - t0) * 1000), "macOS-only adapter")
+            else:
+                res = mirror_claude_app(
+                    versions_dir=paths["home"] / ".local" / "share" / "claude" / "versions",
+                    stable_dir=paths["home"] / ".local" / "share" / "claude" / "stable",
+                    bin_link=paths["home"] / ".local" / "bin" / "claude",
+                    dry_run=dry_run,
+                )
+                rc = 0 if res["status"] in {"ok", "skipped"} else 1
+                summary = res.get("reason") or f"Claude {res.get('version')} ({res.get('mode')})"
+                _record("claude_app_mirror", res["status"], rc, int((time.monotonic() - t0) * 1000), summary, res)
+
+            # Step 3c: patched_cli
+            t0 = time.monotonic()
+            if inject_fail == "patched_cli":
+                _record(
+                    "patched_cli",
+                    "failed",
+                    1,
+                    int((time.monotonic() - t0) * 1000),
+                    "Injected failure (patched_cli)",
+                )
+            else:
+                adapters_manifest = overlay_dir / "manifests" / "adapters.toml"
+                res = run_patched_clis(adapters_manifest, dry_run=dry_run, current_platform=plat)
+                rc = 0 if res["status"] in {"ok", "skipped"} else 1
+                _record(
+                    "patched_cli",
+                    res["status"],
+                    rc,
+                    int((time.monotonic() - t0) * 1000),
+                    res.get("reason") or f"{len(res.get('items', []))} patched CLI item(s) processed",
+                    res,
+                )
+
+            # Step 3d: skills_sync
+            t0 = time.monotonic()
+            if inject_fail == "skills_sync":
+                _record(
+                    "skills_sync",
+                    "failed",
+                    1,
+                    int((time.monotonic() - t0) * 1000),
+                    "Injected failure (skills_sync)",
+                )
+            else:
+                skills_cfg = overlay_cfg.get("skills", {})
+                if isinstance(skills_cfg, dict) and skills_cfg.get("source") and skills_cfg.get("targets"):
+                    src = _expand_path(str(skills_cfg["source"]))
+                    tgts = [_expand_path(str(t)) for t in skills_cfg["targets"]]
+                    res = sync_skills(src, tgts, dry_run=dry_run)
+                    rc = 0 if res["status"] in {"ok", "warn"} else 1
+                    _record(
+                        "skills_sync",
+                        res["status"],
+                        rc,
+                        int((time.monotonic() - t0) * 1000),
+                        f"synced={res['synced']} unchanged={res['unchanged']} repaired={res['repaired']}",
+                        res,
+                    )
+                else:
+                    _record(
+                        "skills_sync",
+                        "skipped",
+                        0,
+                        int((time.monotonic() - t0) * 1000),
+                        "No [skills] source/targets declared in overlay config",
+                    )
+
+            # If caller injected a custom step name not matching built-ins, still honor it.
+            known_step_names = {s["name"] for s in steps}
+            if inject_fail and inject_fail not in known_step_names:
+                _record(inject_fail, "failed", 1, 0, f"Injected failure ({inject_fail})")
+
+        # Step 4: finalize (doctor + status.json + report.html)
+        doc_rc, doctor_report = run_doctor()
+        failed_steps = [s["name"] for s in steps if s["status"] == "failed" or s["exit_code"] != 0]
+        if doc_rc != 0:
+            failed_steps.append("doctor")
+
+        overall_status = "failed" if failed_steps else "ok"
+        finished_at = _utc_now()
+        report_path = state_dir / "report.html"
+        status_path = state_dir / "status.json"
+
+        payload: dict[str, Any] = {
+            "run_id": run_id,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "dry_run": dry_run,
+            "status": overall_status,
+            "steps": steps,
+            "failed_steps": failed_steps,
+            "doctor": doctor_report,
+            "report_html": str(report_path),
+        }
+
+        tmp_status = status_path.with_suffix(".json.tmp")
+        tmp_status.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp_status.replace(status_path)
+        write_report_html(payload, report_path)
+
+        webhook_url = (
+            os.environ.get("HARNESS_NOTIFY_WEBHOOK", "").strip()
+            or str(overlay_cfg.get("notify_webhook") or (overlay_cfg.get("notifications") or {}).get("webhook_url", "")).strip()
+        )
+        if failed_steps and webhook_url and not dry_run:
+            sent, detail = _send_failure_webhook(webhook_url, payload)
+            payload["webhook_alert"] = {"sent": sent, "detail": detail}
+
+        return (1 if failed_steps else 0), payload
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+# ---------------------------------------------------------------------------
+# harness add (30-second idempotent manifest registration)
+# ---------------------------------------------------------------------------
+
+
+def run_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    paths = _paths()
+    overlay_dir = Path(args.overlay).expanduser() if args.overlay else paths["overlay_dir"]
+    manifests_dir = overlay_dir / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+
+    tool_type = args.type
+    name = args.name.strip()
+
+    if tool_type == "brew":
+        manifest = manifests_dir / "brew.toml"
+        section = "casks" if args.cask else "formulae"
+        entry: dict[str, Any] = {"name": name, "package": args.package or name}
+    elif tool_type == "mise":
+        manifest = manifests_dir / "mise.toml"
+        section = "tools"
+        entry = {"name": name, "package": args.package or name, "version": args.version or "latest"}
+    elif tool_type == "gh-dmg":
+        if not args.repo or not args.asset:
+            return 1, {"status": "failed", "reason": "--type gh-dmg requires --repo and --asset"}
+        manifest = manifests_dir / "gh_dmg.toml"
+        section = "apps"
+        entry = {
+            "name": name,
+            "repo": args.repo,
+            "asset_regex": args.asset,
+            "app_name": args.app or f"{name}.app",
+            "require_codesign": True,
+        }
+    elif tool_type in {"patched", "custom"}:
+        if not args.cmd and not args.check:
+            return 1, {"status": "failed", "reason": f"--type {tool_type} requires --cmd or --check"}
+        manifest = manifests_dir / "adapters.toml"
+        section = "patched_cli"
+        entry = {
+            "name": name,
+            "kind": tool_type,
+            "enabled": True,
+            "upgrade_cmd": args.cmd or "",
+            "check_cmd": args.check or "",
+        }
+        if args.rollback:
+            entry["rollback_cmd"] = args.rollback
+    else:
+        return 1, {"status": "failed", "reason": f"Unsupported tool type: {tool_type}"}
+
+    existing_text = manifest.read_text(encoding="utf-8") if manifest.is_file() else ""
+    existing_data = load_file(manifest) if manifest.is_file() else {}
+    existing_items = existing_data.get(section, [])
+    if isinstance(existing_items, list):
+        for item in existing_items:
+            if isinstance(item, dict) and str(item.get("name", "")).strip() == name:
+                return 0, {
+                    "status": "already_exists",
+                    "name": name,
+                    "type": tool_type,
+                    "manifest": str(manifest),
+                }
+
+    block_lines = [f"[[{section}]]"]
+    for key, val in entry.items():
+        block_lines.append(f"{key} = {format_toml_value(val)}")
+    block = "\n".join(block_lines) + "\n"
+
+    sep = "\n" if existing_text and not existing_text.endswith("\n\n") else ""
+    if existing_text and not existing_text.endswith("\n"):
+        sep = "\n\n"
+    candidate_text = existing_text + sep + block
+
+    tmp_path = manifest.with_suffix(".toml.tmp")
+    tmp_path.write_text(candidate_text, encoding="utf-8")
+    try:
+        # Round-trip validation before atomic commit
+        load_file(tmp_path)
+        tmp_path.replace(manifest)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        return 1, {"status": "failed", "reason": f"TOML validation failed: {exc}"}
+
+    return 0, {
+        "status": "added",
+        "name": name,
+        "type": tool_type,
+        "section": section,
+        "manifest": str(manifest),
+        "entry": entry,
+    }
+
+
+# ---------------------------------------------------------------------------
+# harness schedule (macOS launchd / Linux systemd-user or cron)
+# ---------------------------------------------------------------------------
+
+
+def _render_template(template_path: Path, variables: dict[str, str]) -> str:
+    content = template_path.read_text(encoding="utf-8")
+    for key, val in variables.items():
+        content = content.replace(f"{{{{{key}}}}}", val)
+    return content
+
+
+def run_schedule(action: str, *, dry_run: bool = False) -> tuple[int, dict[str, Any]]:
+    paths = _paths()
+    plat = platform.system().lower()
+    home = paths["home"]
+    state_dir = paths["state_dir"]
+    logs_dir = paths["logs_dir"]
+    kit_dir = paths["kit_dir"]
+    harness_bin = str(home / ".local" / "bin" / "harness")
+    if not Path(harness_bin).exists():
+        harness_bin = str(kit_dir / "bin" / "harness")
+
+    variables = {
+        "HARNESS_BIN": harness_bin,
+        "STATE_DIR": str(state_dir),
+        "LOG_DIR": str(logs_dir),
+        "HOME_DIR": str(home),
+    }
+
+    if plat == "darwin":
+        agents_dir = Path(os.environ.get("HARNESS_LAUNCHAGENTS_DIR") or (home / "Library" / "LaunchAgents"))
+        plist_path = agents_dir / "com.ai-harness.daily.plist"
+        tmpl = kit_dir / "configs" / "launchd" / "com.ai-harness.daily.plist.tmpl"
+
+        if action == "status":
+            installed = plist_path.is_file()
+            return 0, {
+                "status": "installed" if installed else "not_installed",
+                "backend": "launchd",
+                "plist": str(plist_path),
+            }
+
+        if action == "install":
+            rendered = _render_template(tmpl, variables)
+            if "/Documents/" in rendered:
+                return 1, {"status": "failed", "reason": "Rendered plist illegally references /Documents/"}
+            if dry_run:
+                return 0, {
+                    "status": "dry_run",
+                    "action": "install",
+                    "backend": "launchd",
+                    "plist": str(plist_path),
+                }
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            agents_dir.mkdir(parents=True, exist_ok=True)
+            plist_path.write_text(rendered, encoding="utf-8")
+            launchctl = shutil.which("launchctl")
+            loaded = False
+            if launchctl and os.environ.get("HARNESS_SKIP_LAUNCHCTL", "") != "1":
+                uid = os.getuid()
+                subprocess.run(
+                    [launchctl, "bootout", f"gui/{uid}/com.ai-harness.daily"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                proc = subprocess.run(
+                    [launchctl, "bootstrap", f"gui/{uid}", str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                loaded = proc.returncode == 0
+            return 0, {
+                "status": "installed",
+                "backend": "launchd",
+                "plist": str(plist_path),
+                "loaded": loaded,
+            }
+
+        if action == "uninstall":
+            if dry_run:
+                return 0, {"status": "dry_run", "action": "uninstall", "backend": "launchd", "plist": str(plist_path)}
+            launchctl = shutil.which("launchctl")
+            if launchctl and os.environ.get("HARNESS_SKIP_LAUNCHCTL", "") != "1":
+                subprocess.run(
+                    [launchctl, "bootout", f"gui/{os.getuid()}/com.ai-harness.daily"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            plist_path.unlink(missing_ok=True)
+            return 0, {"status": "uninstalled", "backend": "launchd", "plist": str(plist_path)}
+
+    # Linux: prefer systemd --user when available, otherwise user crontab
+    systemd_dir = home / ".config" / "systemd" / "user"
+    service_path = systemd_dir / "ai-harness-upgrade.service"
+    timer_path = systemd_dir / "ai-harness-upgrade.timer"
+    systemctl = shutil.which("systemctl")
+    use_systemd = bool(systemctl and os.environ.get("HARNESS_FORCE_CRON", "") != "1")
+
+    if use_systemd:
+        if action == "status":
+            installed = service_path.is_file() and timer_path.is_file()
+            return 0, {
+                "status": "installed" if installed else "not_installed",
+                "backend": "systemd-user",
+                "timer": str(timer_path),
+            }
+        if action == "install":
+            svc_tmpl = kit_dir / "configs" / "systemd" / "ai-harness-upgrade.service.tmpl"
+            tmr_tmpl = kit_dir / "configs" / "systemd" / "ai-harness-upgrade.timer.tmpl"
+            if dry_run:
+                return 0, {"status": "dry_run", "action": "install", "backend": "systemd-user", "timer": str(timer_path)}
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            systemd_dir.mkdir(parents=True, exist_ok=True)
+            service_path.write_text(_render_template(svc_tmpl, variables), encoding="utf-8")
+            timer_path.write_text(_render_template(tmr_tmpl, variables), encoding="utf-8")
+            enabled = False
+            if systemctl:
+                subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, check=False)
+                proc = subprocess.run(
+                    [systemctl, "--user", "enable", "--now", "ai-harness-upgrade.timer"],
+                    capture_output=True,
+                    check=False,
+                )
+                enabled = proc.returncode == 0
+            return 0, {"status": "installed", "backend": "systemd-user", "timer": str(timer_path), "enabled": enabled}
+        if action == "uninstall":
+            if dry_run:
+                return 0, {"status": "dry_run", "action": "uninstall", "backend": "systemd-user", "timer": str(timer_path)}
+            if systemctl:
+                subprocess.run(
+                    [systemctl, "--user", "disable", "--now", "ai-harness-upgrade.timer"],
+                    capture_output=True,
+                    check=False,
+                )
+            timer_path.unlink(missing_ok=True)
+            service_path.unlink(missing_ok=True)
+            return 0, {"status": "uninstalled", "backend": "systemd-user"}
+
+    # User crontab fallback
+    cron_marker = "# ai-harness-daily"
+    cron_line = f"30 3 * * * {harness_bin} upgrade >> {logs_dir}/daily-upgrade.log 2>&1 {cron_marker}"
+    crontab = shutil.which("crontab")
+    if not crontab:
+        return 1, {"status": "failed", "reason": "Neither systemctl nor crontab available"}
+
+    current = subprocess.run([crontab, "-l"], capture_output=True, text=True, check=False)
+    lines = [ln for ln in (current.stdout or "").splitlines() if ln.strip()]
+    has_entry = any(cron_marker in ln for ln in lines)
+
+    if action == "status":
+        return 0, {"status": "installed" if has_entry else "not_installed", "backend": "cron"}
+    if action == "install":
+        if dry_run:
+            return 0, {"status": "dry_run", "action": "install", "backend": "cron", "entry": cron_line}
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        filtered = [ln for ln in lines if cron_marker not in ln]
+        filtered.append(cron_line)
+        subprocess.run([crontab, "-"], input="\n".join(filtered) + "\n", text=True, check=True)
+        return 0, {"status": "installed", "backend": "cron", "entry": cron_line}
+    if action == "uninstall":
+        if dry_run:
+            return 0, {"status": "dry_run", "action": "uninstall", "backend": "cron"}
+        filtered = [ln for ln in lines if cron_marker not in ln]
+        subprocess.run([crontab, "-"], input=("\n".join(filtered) + "\n") if filtered else "", text=True, check=True)
+        return 0, {"status": "uninstalled", "backend": "cron"}
+
+    return 1, {"status": "failed", "reason": f"Unknown schedule action: {action}"}
+
+
+# ---------------------------------------------------------------------------
+# Output formatting & argument parsing
+# ---------------------------------------------------------------------------
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    if "checks" in payload:
+        print(f"harness doctor: {payload['status']} (profile={payload['profile']}, platform={payload['platform']})")
+        for chk in payload["checks"]:
+            print(f"  [{chk['status']:4s}] {chk['name']}: {chk['summary']}")
+        return
+    if "steps" in payload:
+        print(f"harness upgrade: {payload['status']} (run_id={payload['run_id']})")
+        for step in payload["steps"]:
+            print(f"  [{step['status'].upper():7s}] {step['name']} ({step['duration_ms']}ms): {step['summary']}")
+        if payload.get("failed_steps"):
+            print(f"  FAILED STEPS: {', '.join(payload['failed_steps'])}")
+        print(f"  report: {payload.get('report_html')}")
+        return
+    print(json.dumps(payload, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness",
+        description="Deterministic cross-platform AI developer harness manager.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Run read-only environment and receipt health checks")
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_doc.add_argument("--profile", default=None, help="Override machine profile")
+    p_doc.add_argument("--strict", action="store_true", help="Treat WARN checks as FAIL")
+
+    p_upg = sub.add_parser("upgrade", help="Run 4-step controlled upgrade with anti-fake-green enforcement")
+    p_upg.add_argument("--dry-run", action="store_true", help="Preview upgrade steps without mutating")
+    p_upg.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_upg.add_argument("--inject-fail", default=None, help="Force a named step to fail for contract verification")
+    p_upg.add_argument("--skip-topgrade", action="store_true", help="Skip Step 2 topgrade execution")
+
+    p_app = sub.add_parser("apply", help="Apply declarative dotfiles via chezmoi with 1Password SA injection")
+    p_app.add_argument("--dry-run", action="store_true", help="Preview chezmoi apply changes")
+    p_app.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_add = sub.add_parser("add", help="Register a tool idempotently into overlay manifests")
+    p_add.add_argument("name", help="Tool or app identifier")
+    p_add.add_argument("--type", required=True, choices=["brew", "mise", "gh-dmg", "patched", "custom"])
+    p_add.add_argument("--package", default=None, help="Package name (brew/mise)")
+    p_add.add_argument("--version", default=None, help="Version spec (mise)")
+    p_add.add_argument("--cask", action="store_true", help="Register under [[casks]] for --type brew")
+    p_add.add_argument("--repo", default=None, help="GitHub owner/repo (gh-dmg)")
+    p_add.add_argument("--asset", default=None, help="Asset regex (gh-dmg)")
+    p_add.add_argument("--app", default=None, help="Bundle name e.g. Tool.app (gh-dmg)")
+    p_add.add_argument("--cmd", default=None, help="Upgrade command (patched/custom)")
+    p_add.add_argument("--check", default=None, help="Post-upgrade verification command (patched/custom)")
+    p_add.add_argument("--rollback", default=None, help="Rollback command on check failure")
+    p_add.add_argument("--overlay", default=None, help="Explicit overlay directory")
+    p_add.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_skills = sub.add_parser("skills", help="Manage canonical skill symlinks")
+    skills_sub = p_skills.add_subparsers(dest="skills_cmd", required=True)
+    p_sync = skills_sub.add_parser("sync", help="Synchronize skill symlinks using canonical realpath")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying symlinks")
+    p_sync.add_argument("--source", default=None, help="Canonical physical skills source directory")
+    p_sync.add_argument("--targets", default=None, help="Comma-separated target skill directories")
+    p_sync.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_sched = sub.add_parser("schedule", help="Manage the single 03:30 daily schedule")
+    p_sched.add_argument("action", choices=["install", "status", "uninstall"])
+    p_sched.add_argument("--dry-run", action="store_true", help="Preview schedule changes")
+    p_sched.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "doctor":
+        rc, payload = run_doctor(profile=args.profile, strict=args.strict)
+        _emit(payload, as_json=args.json)
+        return rc
+
+    if args.command == "upgrade":
+        rc, payload = run_upgrade(
+            dry_run=args.dry_run,
+            inject_fail=args.inject_fail,
+            skip_topgrade=args.skip_topgrade,
+        )
+        _emit(payload, as_json=args.json)
+        return rc
+
+    if args.command == "apply":
+        paths = _paths()
+        overlay_cfg = _load_overlay_config(paths["overlay_dir"])
+        payload = apply_chezmoi(paths["overlay_dir"], dry_run=args.dry_run, config=overlay_cfg)
+        _emit(payload, as_json=args.json)
+        return 0 if payload["status"] == "ok" else 1
+
+    if args.command == "add":
+        rc, payload = run_add(args)
+        _emit(payload, as_json=args.json)
+        return rc
+
+    if args.command == "skills" and args.skills_cmd == "sync":
+        paths = _paths()
+        overlay_cfg = _load_overlay_config(paths["overlay_dir"])
+        skills_cfg = overlay_cfg.get("skills", {}) if isinstance(overlay_cfg.get("skills"), dict) else {}
+        src_raw = args.source or skills_cfg.get("source")
+        if not src_raw:
+            payload = {"status": "failed", "reason": "No --source specified and no [skills].source in overlay config"}
+            _emit(payload, as_json=args.json)
+            return 1
+        if args.targets:
+            targets = [_expand_path(t.strip()) for t in args.targets.split(",") if t.strip()]
+        else:
+            targets = [_expand_path(str(t)) for t in skills_cfg.get("targets", []) or []]
+        if not targets:
+            payload = {"status": "failed", "reason": "No --targets specified and no [skills].targets in overlay config"}
+            _emit(payload, as_json=args.json)
+            return 1
+        payload = sync_skills(_expand_path(str(src_raw)), targets, dry_run=args.dry_run)
+        _emit(payload, as_json=args.json)
+        return 0 if payload["status"] in {"ok", "warn"} else 1
+
+    if args.command == "schedule":
+        rc, payload = run_schedule(args.action, dry_run=args.dry_run)
+        _emit(payload, as_json=args.json)
+        return rc
+
+    parser.error("Unknown command")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

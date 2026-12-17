@@ -1,0 +1,11 @@
+# Manifest-driven macOS GitHub Release DMG apps.
+
+[[apps]]
+name = "example-desktop"
+enabled = false
+repo = "example/desktop-app"
+asset_regex = "arm64\\.dmg$"
+checksum_regex = "SHA256SUMS"
+app_name = "ExampleDesktop.app"
+process_name = "ExampleDesktop"
+require_codesign = true

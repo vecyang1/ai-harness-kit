@@ -1,0 +1,171 @@
+"""Tests for `harness upgrade`, topgrade safety merge, locking, and anti-fake-green."""
+
+from __future__ import annotations
+
+import fcntl
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import threading
+from pathlib import Path
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_harness_module():
+    loader = importlib.machinery.SourceFileLoader("harness_cli", str(KIT_ROOT / "bin" / "harness"))
+    spec = importlib.util.spec_from_loader("harness_cli", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _setup_clean_sandbox(tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    home = tmp_path / "home"
+    state = home / ".local" / "state" / "ai-harness"
+    config = home / ".config" / "ai-harness"
+    overlay = tmp_path / "overlay"
+    agents = home / "Library" / "LaunchAgents"
+    skills = home / ".agents" / "skills"
+    brew = tmp_path / "brew"
+    for d in (home, state, config, overlay / "manifests", agents, skills, brew / ".git"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HARNESS_HOME", str(home))
+    monkeypatch.setenv("HARNESS_STATE_DIR", str(state))
+    monkeypatch.setenv("HARNESS_CONFIG_DIR", str(config))
+    monkeypatch.setenv("HARNESS_OVERLAY_DIR", str(overlay))
+    monkeypatch.setenv("HARNESS_LAUNCHAGENTS_DIR", str(agents))
+    monkeypatch.setenv("HARNESS_SKILLS_DIRS", str(skills))
+    monkeypatch.setenv("HARNESS_HOMEBREW_PREFIX", str(brew))
+    monkeypatch.setenv("HARNESS_SKIP_LAUNCHCTL", "1")
+    monkeypatch.setenv("HARNESS_PROFILE", "minimal-cli")
+    return {"home": home, "state": state, "overlay": overlay, "brew": brew}
+
+
+def test_merge_topgrade_enforces_mandatory_disables(tmp_path: Path) -> None:
+    mod = _load_harness_module()
+    base = KIT_ROOT / "configs" / "topgrade.base.toml"
+    overlay_tg = tmp_path / "topgrade.overlay.toml"
+    # Even if an overlay attempts to empty misc.disable, mandatory entries stay disabled.
+    overlay_tg.write_text('[misc]\ndisable = []\ncleanup = true\n', encoding="utf-8")
+
+    merged = mod.merge_topgrade_config(base, overlay_tg)
+    disabled = set(merged["misc"]["disable"])
+    assert {"skills", "antigravity_cli", "claude_code"}.issubset(disabled)
+    assert merged["misc"]["cleanup"] is True
+
+
+def test_upgrade_clean_and_inject_fail_antifakegreen(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    # Mock core_tools PASS so test does not depend on host tool availability
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+
+    rc_ok, payload_ok = mod.run_upgrade(dry_run=True, skip_topgrade=True)
+    assert rc_ok == 0
+    assert payload_ok["status"] == "ok"
+    assert payload_ok["failed_steps"] == []
+    assert (sb["state"] / "status.json").is_file()
+    assert (sb["state"] / "report.html").is_file()
+
+    # Anti-fake-green: injecting a failure MUST produce exit code 1 and status == "failed"
+    rc_fail, payload_fail = mod.run_upgrade(dry_run=True, skip_topgrade=True, inject_fail="patched_cli")
+    assert rc_fail == 1
+    assert payload_fail["status"] == "failed"
+    assert "patched_cli" in payload_fail["failed_steps"]
+
+    disk_status = json.loads((sb["state"] / "status.json").read_text(encoding="utf-8"))
+    assert disk_status["status"] == "failed"
+    assert "patched_cli" in disk_status["failed_steps"]
+    report_html = (sb["state"] / "report.html").read_text(encoding="utf-8")
+    assert "Upgrade Failed" in report_html
+    assert "patched_cli" in report_html
+
+
+def test_upgrade_blocks_on_stuck_homebrew_rebase(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod.platform, "system", lambda: "Darwin")
+    (sb["brew"] / ".git" / "rebase-merge").mkdir()
+
+    rc, payload = mod.run_upgrade(dry_run=True, skip_topgrade=True)
+    assert rc == 1
+    assert payload["status"] == "failed"
+    assert "preflight" in payload["failed_steps"]
+    # Step 2/3 should not have run after preflight abort
+    step_names = [s["name"] for s in payload["steps"]]
+    assert step_names == ["preflight"]
+
+
+def test_upgrade_flock_prevents_concurrent_runs(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    lock_path = sb["state"] / "upgrade.lock"
+    with lock_path.open("w", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            rc, payload = mod.run_upgrade(dry_run=True, skip_topgrade=True)
+            assert rc == 1
+            assert payload["failed_steps"] == ["lock"]
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def test_upgrade_sends_single_webhook_alert_on_non_dry_run_failure(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+
+    received: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        monkeypatch.setenv("HARNESS_NOTIFY_WEBHOOK", f"http://127.0.0.1:{port}/hook")
+
+        # Dry run must NOT send webhook
+        rc_dry, _ = mod.run_upgrade(dry_run=True, skip_topgrade=True, inject_fail="topgrade")
+        assert rc_dry == 1
+        assert len(received) == 0
+
+        # Non-dry-run failure sends exactly 1 aggregated alert
+        rc_real, payload = mod.run_upgrade(dry_run=False, skip_topgrade=True, inject_fail="topgrade")
+        assert rc_real == 1
+        assert len(received) == 1
+        assert received[0]["failed_steps"] == payload["failed_steps"]
+    finally:
+        server.shutdown()
+        server.server_close()

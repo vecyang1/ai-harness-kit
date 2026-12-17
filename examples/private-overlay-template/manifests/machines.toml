@@ -1,0 +1,13 @@
+# Machine inventory and profile assignments.
+
+[[machines]]
+name = "workstation-mac"
+os = "darwin"
+profile = "mac-primary"
+notes = "Primary development workstation"
+
+[[machines]]
+name = "build-vps"
+os = "linux"
+profile = "linux-vps"
+notes = "Headless Linux server"

@@ -1,0 +1,16 @@
+# Cross-platform runtimes and CLIs owned by mise (non-overlapping with brew.toml).
+
+[[tools]]
+name = "node"
+package = "node"
+version = "lts"
+
+[[tools]]
+name = "python"
+package = "python"
+version = "3.12"
+
+[[tools]]
+name = "uv"
+package = "uv"
+version = "latest"

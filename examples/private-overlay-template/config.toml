@@ -1,0 +1,20 @@
+# Example overlay configuration (zero plaintext secrets).
+
+default_profile = "mac-primary"
+
+[onepassword]
+# Optional path to an unattended 1Password helper or macOS Keychain entry.
+op_env_helper = ""
+keychain_service = "com.example.ai-harness.service-account"
+keychain_account = "ai-harness-service-account"
+
+[notifications]
+# Optional webhook URL; prefer setting HARNESS_NOTIFY_WEBHOOK in runtime env.
+webhook_url = ""
+
+[skills]
+source = "$HOME/.local/share/ai-harness/skills"
+targets = [
+  "$HOME/.claude/skills",
+  "$HOME/.codex/skills",
+]

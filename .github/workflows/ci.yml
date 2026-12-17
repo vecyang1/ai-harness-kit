@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python3 -m pip install pytest
+
+      - name: Validate POSIX bootstrap syntax
+        run: sh -n bootstrap.sh
+
+      - name: Run unit and contract test suite
+        run: python3 -m pytest -v
+
+      - name: Smoke-test bootstrap dry-run
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            PROFILE="mac-secondary"
+          else
+            PROFILE="linux-vps"
+          fi
+          sh ./bootstrap.sh --dry-run --profile "$PROFILE" --no-schedule --overlay ./examples/private-overlay-template

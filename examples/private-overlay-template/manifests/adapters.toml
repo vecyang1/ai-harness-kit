@@ -1,0 +1,12 @@
+# Custom and patched CLI lifecycle entries.
+
+[[patched_cli]]
+name = "example-tool"
+kind = "patched"
+enabled = false
+platforms = ["darwin", "linux"]
+upgrade_cmd = "echo upgrading example-tool"
+patch_cmd = "echo replaying local patch"
+check_cmd = "echo verifying contract"
+rollback_cmd = "echo rolling back example-tool"
+timeout_seconds = 120

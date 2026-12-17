@@ -1,0 +1,12 @@
+[Unit]
+Description=AI Harness daily controlled upgrade
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={{STATE_DIR}}
+Environment=PATH={{HOME_DIR}}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={{HARNESS_BIN}} upgrade
+StandardOutput=append:{{LOG_DIR}}/daily-upgrade.stdout.log
+StandardError=append:{{LOG_DIR}}/daily-upgrade.stderr.log
