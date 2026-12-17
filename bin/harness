@@ -28,6 +28,7 @@ if str(KIT_ROOT) not in sys.path:
 from adapters.chezmoi_1p import apply_chezmoi
 from adapters.claude_app_mirror import mirror_claude_app
 from adapters.gh_dmg import sync_gh_dmg_apps
+from adapters.launchd_shim import run_job_spec
 from adapters.patched_cli import run_patched_clis
 from adapters.report_html import write_report_html
 from adapters.skills_sync import check_skills_links, sync_skills
@@ -291,6 +292,7 @@ def _check_launchd_health(plat: str, home: Path, overlay_dir: Path) -> dict[str,
     allowed_labels: set[str] = {"com.ai-harness.daily"}
     allowed_prefixes: list[str] = []
     allowed_updater_plists: set[str] = set()
+    ignored_documents_labels: set[str] = set()
     if whitelist_path.is_file():
         try:
             wl = load_file(whitelist_path)
@@ -298,6 +300,7 @@ def _check_launchd_health(plat: str, home: Path, overlay_dir: Path) -> dict[str,
             allowed_labels.update(str(x) for x in ld.get("allowed_labels", []))
             allowed_prefixes.extend(str(x) for x in ld.get("allowed_prefixes", []))
             allowed_updater_plists.update(str(x) for x in ld.get("allowed_updater_plists", []))
+            ignored_documents_labels.update(str(x) for x in ld.get("ignored_documents_labels", []))
         except Exception:
             pass
 
@@ -314,12 +317,13 @@ def _check_launchd_health(plat: str, home: Path, overlay_dir: Path) -> dict[str,
                     pdata = plistlib.load(handle)
                 if isinstance(pdata.get("Label"), str):
                     label = pdata["Label"]
-                if _plist_contains_documents(pdata):
+                if _plist_contains_documents(pdata) and label not in ignored_documents_labels:
                     documents_plists.append(fname)
             except Exception:
                 pass
 
-            if fnmatch.fnmatch(fname.lower(), "*updater*.plist"):
+            low = fname.lower()
+            if fnmatch.fnmatch(low, "*updater*.plist") or fnmatch.fnmatch(low, "*autoupdate*.plist") or fnmatch.fnmatch(low, "*auto-update*.plist"):
                 whitelisted = (
                     label in allowed_labels
                     or fname in allowed_updater_plists
@@ -1176,6 +1180,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("--dry-run", action="store_true", help="Preview schedule changes")
     p_sched.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
+    p_run_job = sub.add_parser("run-job", help="Run a TCC-safe launchd job spec and emit receipt")
+    p_run_job.add_argument("label", help="Job label matching launchd-specs/<label>.json")
+
     return parser
 
 
@@ -1246,6 +1253,14 @@ def main(argv: list[str] | None = None) -> int:
         rc, payload = run_schedule(args.action, dry_run=args.dry_run)
         _emit(payload, as_json=args.json)
         return rc
+
+    if args.command == "run-job":
+        paths = _paths()
+        return run_job_spec(
+            args.label,
+            specs_dir=paths["state_dir"] / "launchd-specs",
+            receipts_dir=paths["receipts_dir"],
+        )
 
     parser.error("Unknown command")
     return 2

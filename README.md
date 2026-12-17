@@ -18,6 +18,7 @@ Deterministic, zero-LLM-budget, cross-platform AI developer harness bootstrap, c
    - Upgrade + local patch replay + post-upgrade contract test + rollback (`patched_cli.py`)
    - Canonical `realpath`-based skill symlink distribution (`skills_sync.py`)
    - Child-process-only 1Password Service Account token injection for `chezmoi apply` (`chezmoi_1p.py`)
+   - TCC-safe macOS launchd job shim and automatic external backup health receipt emitter (`launchd_shim.py`, `harness run-job <label>`)
 3. **Single 03:30 daily schedule, zero Documents-folder dependencies**: All binaries, logs, lockfiles, and state live under `$HOME/.local/bin`, `$HOME/.config/ai-harness`, and `$HOME/.local/state/ai-harness` to avoid macOS TCC `rc=78` failures.
 4. **Anti-fake-green contract**: Any step failure, rollback, or `doctor` failure forces top-level `status: "failed"` in `status.json`, non-zero exit code (`1`), a static HTML report (`report.html`), and an optional single aggregated webhook alert.
 
@@ -26,15 +27,14 @@ Deterministic, zero-LLM-budget, cross-platform AI developer harness bootstrap, c
 ### Public Core Only
 
 ```sh
-./bootstrap.sh --dry-run
-./bootstrap.sh --profile mac-primary
+curl -fsSL https://raw.githubusercontent.com/vecyang1/ai-harness-kit/main/bootstrap.sh | sh
 ```
 
-Or via curl (replace `example/ai-harness-kit` with your fork or upstream repository):
+Or from a local checkout:
 
 ```sh
-HARNESS_KIT_REPO="https://github.com/example/ai-harness-kit.git" \
-  curl -fsSL https://raw.githubusercontent.com/example/ai-harness-kit/main/bootstrap.sh | sh
+./bootstrap.sh --dry-run
+./bootstrap.sh --profile mac-primary
 ```
 
 ### With a Private Overlay
