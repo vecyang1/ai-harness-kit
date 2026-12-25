@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory={{STATE_DIR}}
-Environment=PATH={{HOME_DIR}}/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH={{HOME_DIR}}/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart={{HARNESS_BIN}} upgrade
 StandardOutput=append:{{LOG_DIR}}/daily-upgrade.stdout.log
 StandardError=append:{{LOG_DIR}}/daily-upgrade.stderr.log
