@@ -520,13 +520,34 @@ def run_doctor(
 # ---------------------------------------------------------------------------
 
 
-def merge_topgrade_config(base_path: Path, overlay_path: Path | None) -> dict[str, Any]:
+def merge_topgrade_config(
+    base_path: Path,
+    overlay_path: Path | None,
+    extra_paths: list[Path] | None = None,
+) -> dict[str, Any]:
     merged = load_file(base_path) if base_path.is_file() else {}
+    layers: list[Path] = []
     if overlay_path is not None and overlay_path.is_file():
-        over = load_file(overlay_path)
+        layers.append(overlay_path)
+    for extra in extra_paths or []:
+        if extra.is_file() and extra not in layers:
+            layers.append(extra)
+
+    for layer_path in layers:
+        over = load_file(layer_path)
         for sec, val in over.items():
             if isinstance(val, dict) and isinstance(merged.get(sec), dict):
-                merged[sec].update(val)
+                if sec == "misc" and "disable" in val:
+                    combined_disable: list[str] = []
+                    for item in list(merged[sec].get("disable", []) or []) + list(val.get("disable", []) or []):
+                        item_str = str(item)
+                        if item_str not in combined_disable:
+                            combined_disable.append(item_str)
+                    updated_sec = dict(val)
+                    updated_sec["disable"] = combined_disable
+                    merged[sec].update(updated_sec)
+                else:
+                    merged[sec].update(val)
             else:
                 merged[sec] = val
 
@@ -657,7 +678,13 @@ def run_upgrade(
             else:
                 base_tg = paths["kit_dir"] / "configs" / "topgrade.base.toml"
                 over_tg = overlay_dir / "configs" / "topgrade.overlay.toml"
-                merged_tg = merge_topgrade_config(base_tg, over_tg if over_tg.is_file() else None)
+                profile = _detect_profile(None, paths)
+                profile_tg = overlay_dir / "configs" / f"topgrade.{profile}.toml"
+                merged_tg = merge_topgrade_config(
+                    base_tg,
+                    over_tg if over_tg.is_file() else None,
+                    extra_paths=[profile_tg] if profile_tg.is_file() else None,
+                )
                 rendered_tg = state_dir / "topgrade.rendered.toml"
                 rendered_tg.write_text(dump_toml(merged_tg), encoding="utf-8")
 
@@ -674,11 +701,39 @@ def run_upgrade(
                     cmd = [topgrade_bin, "--config", str(rendered_tg), "--yes", "--no-ask-retry"]
                     if dry_run:
                         cmd.append("--dry-run")
-                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
-                    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                    tg_env = os.environ.copy()
+                    if plat == "linux":
+                        tg_env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=1800,
+                        env=tg_env,
+                    )
+                    stdout_raw = (proc.stdout or "").strip()
+                    stderr_raw = (proc.stderr or "").strip()
+                    paths["logs_dir"].mkdir(parents=True, exist_ok=True)
+                    tg_log = paths["logs_dir"] / "topgrade.last.log"
+                    tg_log_tmp = paths["logs_dir"] / f".topgrade.last.log.{os.getpid()}.tmp"
+                    full_log = (
+                        f"=== run_id={run_id} exit_code={proc.returncode} ===\n"
+                        f"--- stdout ---\n{proc.stdout or ''}\n"
+                        f"--- stderr ---\n{proc.stderr or ''}\n"
+                    )
+                    tg_log_tmp.write_text(full_log, encoding="utf-8")
+                    os.replace(tg_log_tmp, tg_log)
+                    if stderr_raw:
+                        detail_out = (
+                            f"[stderr tail]\n{stderr_raw[-400:]}\n\n"
+                            f"[stdout tail]\n{stdout_raw[-1200:]}"
+                        )
+                    else:
+                        detail_out = stdout_raw[-1600:]
                     st = "ok" if proc.returncode == 0 else "failed"
                     summary = "topgrade completed" if proc.returncode == 0 else f"topgrade exited {proc.returncode}"
-                    _record("topgrade", st, proc.returncode, int((time.monotonic() - t0) * 1000), summary, out[-1200:])
+                    _record("topgrade", st, proc.returncode, int((time.monotonic() - t0) * 1000), summary, detail_out)
 
             # Step 3a: gh_dmg (macOS)
             t0 = time.monotonic()

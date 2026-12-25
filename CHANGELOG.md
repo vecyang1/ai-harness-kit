@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `merge_topgrade_config()` now unions `misc.disable` lists in order instead of letting overlays overwrite base safety disables (`containers`, `self_update`, `system`), and layers profile-specific overlays (`configs/topgrade.<profile>.toml`) after `configs/topgrade.overlay.toml`.
+- `harness upgrade` now sets `DEBIAN_FRONTEND=noninteractive` by default when running `topgrade` on Linux, persists full `stdout`/`stderr` output to `logs/topgrade.last.log`, and keeps the `stdout` tail (including the `topgrade` summary) intact in `status.json` alongside a short `stderr` tail.
+- `configs/systemd/ai-harness-upgrade.service.tmpl` now includes `/usr/sbin` and `/sbin` in `PATH` so Linux maintenance checks (such as `needrestart`) resolve cleanly.
+
 ## v0.1.0 - 2026-12-18
 
 - Initial public MIT release of `ai-harness-kit`.

@@ -58,6 +58,92 @@ def test_merge_topgrade_enforces_mandatory_disables(tmp_path: Path) -> None:
     assert merged["misc"]["cleanup"] is True
 
 
+def test_merge_topgrade_preserves_base_disables_and_layers_profile_overlay(tmp_path: Path) -> None:
+    mod = _load_harness_module()
+    base = KIT_ROOT / "configs" / "topgrade.base.toml"
+    overlay_tg = tmp_path / "topgrade.overlay.toml"
+    profile_tg = tmp_path / "topgrade.linux-vps.toml"
+    overlay_tg.write_text('[misc]\ndisable = ["snap"]\n', encoding="utf-8")
+    profile_tg.write_text('[misc]\ndisable = ["node", "firmware", "certbot", "snap"]\n', encoding="utf-8")
+
+    merged = mod.merge_topgrade_config(base, overlay_tg, extra_paths=[profile_tg])
+    disabled_list = merged["misc"]["disable"]
+    assert len(disabled_list) == len(set(disabled_list))
+    assert {
+        "skills",
+        "antigravity_cli",
+        "claude_code",
+        "containers",
+        "self_update",
+        "system",
+        "snap",
+        "node",
+        "firmware",
+        "certbot",
+    }.issubset(set(disabled_list))
+
+
+def test_upgrade_topgrade_persists_full_log_and_keeps_stdout_summary(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setenv("HARNESS_PROFILE", "linux-vps")
+    monkeypatch.setattr(mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+
+    overlay_cfg_dir = sb["overlay"] / "configs"
+    overlay_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (overlay_cfg_dir / "topgrade.linux-vps.toml").write_text(
+        '[misc]\ndisable = ["node", "firmware", "certbot"]\n',
+        encoding="utf-8",
+    )
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_tg = stub_bin / "topgrade"
+    stub_tg.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "assert os.environ.get('DEBIAN_FRONTEND') == 'noninteractive', 'missing DEBIAN_FRONTEND'\n"
+        "print('=== Summary ===')\n"
+        "print('pipx: OK')\n"
+        "print('mise: OK')\n"
+        "sys.stderr.write('STDERR_NOISE_' + ('x' * 2000) + '\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    stub_tg.chmod(0o755)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: str(stub_tg) if name == "topgrade" else None)
+
+    rc, payload = mod.run_upgrade(dry_run=False, skip_topgrade=False)
+    assert rc == 1
+    assert payload["status"] == "failed"
+
+    rendered = (sb["state"] / "topgrade.rendered.toml").read_text(encoding="utf-8")
+    for step_name in ("containers", "self_update", "system", "node", "firmware", "certbot"):
+        assert f'"{step_name}"' in rendered
+
+    full_log = (sb["state"] / "logs" / "topgrade.last.log").read_text(encoding="utf-8")
+    assert "=== Summary ===" in full_log
+    assert "STDERR_NOISE_" in full_log
+    assert "exit_code=1" in full_log
+
+    disk_status = json.loads((sb["state"] / "status.json").read_text(encoding="utf-8"))
+    tg_step = next(s for s in disk_status["steps"] if s["name"] == "topgrade")
+    assert "=== Summary ===" in tg_step["detail"]
+    assert "pipx: OK" in tg_step["detail"]
+    assert "[stderr tail]" in tg_step["detail"]
+    assert "[stdout tail]" in tg_step["detail"]
+
+
 def test_upgrade_clean_and_inject_fail_antifakegreen(tmp_path: Path, monkeypatch) -> None:
     mod = _load_harness_module()
     sb = _setup_clean_sandbox(tmp_path, monkeypatch)
