@@ -180,6 +180,108 @@ def test_upgrade_clean_and_inject_fail_antifakegreen(tmp_path: Path, monkeypatch
     assert "patched_cli" in report_html
 
 
+def test_upgrade_separates_external_receipts_from_upgrade_status(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+    (sb["state"] / "receipts").mkdir()
+    (sb["state"] / "receipts" / "com.vec.bali-hunsha-wechat-radar.json").write_text(
+        json.dumps(
+            {
+                "lane": "com.vec.bali-hunsha-wechat-radar",
+                "finished_at": "2026-12-26T00:00:00Z",
+                "exit_code": 2,
+                "summary": "owner-approved fail-closed alert",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, payload = mod.run_upgrade(dry_run=True, skip_topgrade=True)
+
+    assert rc == 0
+    assert payload["status"] == "ok"
+    assert payload["upgrade_status"] == "ok"
+    assert payload["external_receipts_status"] == "FAIL"
+    assert payload["external_receipts"]["receipts"][0]["lane"] == "com.vec.bali-hunsha-wechat-radar"
+    assert all(check["name"] != "external_receipts" for check in payload["doctor"]["checks"])
+
+
+def test_upgrade_self_watcher_receipt_does_not_deadlock_upgrade_body(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+    (sb["state"] / "receipts").mkdir()
+    (sb["state"] / "receipts" / "com.vec.async-health-watch.json").write_text(
+        json.dumps(
+            {
+                "lane": "com.vec.async-health-watch",
+                "finished_at": "2026-12-26T00:00:00Z",
+                "exit_code": 1,
+                "summary": "watcher observed its own prior status",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, payload = mod.run_upgrade(dry_run=True, skip_topgrade=True)
+
+    assert rc == 0
+    assert payload["status"] == "ok"
+    assert payload["external_receipts_status"] == "FAIL"
+
+
+def test_doctor_strict_keeps_external_receipt_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+    (sb["state"] / "receipts").mkdir()
+    (sb["state"] / "receipts" / "com.vec.weekly-contacts-intel-sync.json").write_text(
+        json.dumps(
+            {
+                "lane": "com.vec.weekly-contacts-intel-sync",
+                "finished_at": "2026-12-26T00:00:00Z",
+                "exit_code": 1,
+                "summary": "manual Python.app TCC pending",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, report = mod.run_doctor(strict=True)
+
+    assert rc == 1
+    external = next(check for check in report["checks"] if check["name"] == "external_receipts")
+    assert external["status"] == "FAIL"
+
+
 def test_upgrade_blocks_on_stuck_homebrew_rebase(tmp_path: Path, monkeypatch) -> None:
     mod = _load_harness_module()
     sb = _setup_clean_sandbox(tmp_path, monkeypatch)

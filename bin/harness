@@ -480,6 +480,7 @@ def run_doctor(
     *,
     profile: str | None = None,
     strict: bool = False,
+    include_external_receipts: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     paths = _paths()
     plat = platform.system().lower()
@@ -492,8 +493,9 @@ def run_doctor(
         _check_core_tools(plat, resolved_profile, strict=strict),
         _check_launchd_health(plat, paths["home"], paths["overlay_dir"]),
         _check_skills_links(paths["home"], overlay_cfg),
-        _check_external_receipts(paths["receipts_dir"], strict=strict),
     ]
+    if include_external_receipts:
+        checks.append(_check_external_receipts(paths["receipts_dir"], strict=strict))
 
     statuses = {c["status"] for c in checks}
     if "FAIL" in statuses:
@@ -508,6 +510,7 @@ def run_doctor(
         "platform": plat,
         "profile": resolved_profile,
         "strict": strict,
+        "external_receipts_included": include_external_receipts,
         "status": overall,
         "checks": checks,
     }
@@ -849,8 +852,11 @@ def run_upgrade(
             if inject_fail and inject_fail not in known_step_names:
                 _record(inject_fail, "failed", 1, 0, f"Injected failure ({inject_fail})")
 
-        # Step 4: finalize (doctor + status.json + report.html)
-        doc_rc, doctor_report = run_doctor()
+        # Step 4: finalize. Upgrade health is independent from out-of-band business
+        # receipts, which remain visible and fail-closed through `harness doctor`
+        # and the Ops & Deploy digest.
+        doc_rc, doctor_report = run_doctor(include_external_receipts=False)
+        external_receipts_report = _check_external_receipts(paths["receipts_dir"], strict=False)
         failed_steps = [s["name"] for s in steps if s["status"] == "failed" or s["exit_code"] != 0]
         if doc_rc != 0:
             failed_steps.append("doctor")
@@ -866,9 +872,12 @@ def run_upgrade(
             "finished_at": finished_at,
             "dry_run": dry_run,
             "status": overall_status,
+            "upgrade_status": overall_status,
+            "external_receipts_status": external_receipts_report["status"],
             "steps": steps,
             "failed_steps": failed_steps,
             "doctor": doctor_report,
+            "external_receipts": external_receipts_report,
             "report_html": str(report_path),
         }
 

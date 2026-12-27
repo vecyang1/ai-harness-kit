@@ -78,7 +78,7 @@ Out-of-band backup jobs remain decoupled from this repository. Each external job
 }
 ```
 
-`harness doctor` aggregates all receipts and flags non-zero exits or stale timestamps.
+`harness doctor` aggregates all receipts and flags non-zero exits or stale timestamps. `harness upgrade` keeps its scheduler verdict in `upgrade_status` and exposes the independent receipt verdict in `external_receipts_status`; this prevents an out-of-band business lane from making the upgrade body look unhealthy while preserving fail-closed operator checks.
 
 ## Testing
 
