@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [2026-12-28] - 2026-12-28
+
+### Improvements
+- Merge origin/main into main (`6a4079a`)
+
+### Maintenance
+- Auto-sanitize privacy files and local paths (`9ffb4ed`)
+
 ### Fixed
 - `harness upgrade` now records `upgrade_status` separately from `external_receipts_status`. External business receipt failures remain visible in `status.json` and continue to fail closed in `harness doctor --strict` and Ops & Deploy digest checks, while they no longer deadlock the upgrade body or its scheduler lane.
 - `merge_topgrade_config()` now unions `misc.disable` lists in order instead of letting overlays overwrite base safety disables (`containers`, `self_update`, `system`), and layers profile-specific overlays (`configs/topgrade.<profile>.toml`) after `configs/topgrade.overlay.toml`.
