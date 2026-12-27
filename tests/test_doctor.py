@@ -107,6 +107,36 @@ def test_launchd_health_flags_wild_updater_and_documents_ref(tmp_path: Path, mon
     assert "com.rogue.tool-updater.plist" in bad["documents_plists"]
 
 
+def test_launchd_health_allows_explicit_documents_label(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_harness_module()
+    agents_dir = tmp_path / "LaunchAgents"
+    agents_dir.mkdir()
+    overlay_dir = tmp_path / "overlay"
+    (overlay_dir / "manifests").mkdir(parents=True)
+    (overlay_dir / "manifests" / "hooks-whitelist.toml").write_text(
+        '[launchd]\n'
+        'allowed_labels = ["com.ai-harness.daily", "com.vec.n8n-operations-hub"]\n'
+        'ignored_documents_labels = ["com.vec.n8n-operations-hub"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HARNESS_LAUNCHAGENTS_DIR", str(agents_dir))
+    monkeypatch.setenv("HARNESS_SKIP_LAUNCHCTL", "1")
+
+    n8n_plist = {
+        "Label": "com.vec.n8n-operations-hub",
+        "ProgramArguments": [
+            "/opt/homebrew/bin/node",
+            str(tmp_path / "Documents" / "26.09.07-n8n-operations-hub" / "app.js"),
+        ],
+    }
+    with (agents_dir / "com.vec.n8n-operations-hub.plist").open("wb") as handle:
+        plistlib.dump(n8n_plist, handle)
+
+    result = mod._check_launchd_health("darwin", tmp_path, overlay_dir)
+    assert result["status"] == "PASS"
+    assert result["documents_plists"] == []
+
+
 def test_external_receipts_fresh_stale_and_failed(tmp_path: Path) -> None:
     mod = _load_harness_module()
     receipts = tmp_path / "receipts"
