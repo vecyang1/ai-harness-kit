@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -13,9 +14,12 @@ from adapters.toml_compat import load_file
 
 def _default_cmd_runner(cmd: str, timeout: int) -> tuple[int, str]:
     try:
+        argv = shlex.split(cmd)
+        if not argv:
+            return 2, "Command is empty"
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             capture_output=True,
             text=True,
             check=False,
@@ -25,8 +29,12 @@ def _default_cmd_runner(cmd: str, timeout: int) -> tuple[int, str]:
         if len(out) > 1200:
             out = out[-1200:]
         return proc.returncode, out
+    except ValueError as exc:
+        return 2, f"Invalid command: {exc}"
     except subprocess.TimeoutExpired:
         return 124, f"Command timed out after {timeout}s"
+    except OSError as exc:
+        return 127, f"Command failed: {exc}"
 
 
 def run_patched_clis(
