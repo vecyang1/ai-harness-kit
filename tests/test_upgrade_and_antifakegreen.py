@@ -9,6 +9,9 @@ import importlib.util
 import json
 import threading
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 KIT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -116,6 +119,8 @@ def _run_topgrade_env_capture(
     system_name: str,
     overlay_toml: str | None = None,
     preset_env: str | None = None,
+    merged_override: dict[str, Any] | None = None,
+    stub_dump_toml: bool = False,
 ) -> tuple[int, dict, dict]:
     mod = _load_harness_module()
     sb = _setup_clean_sandbox(tmp_path, monkeypatch)
@@ -139,6 +144,11 @@ def _run_topgrade_env_capture(
         overlay_cfg_dir = sb["overlay"] / "configs"
         overlay_cfg_dir.mkdir(parents=True, exist_ok=True)
         (overlay_cfg_dir / "topgrade.overlay.toml").write_text(overlay_toml, encoding="utf-8")
+
+    if merged_override is not None:
+        monkeypatch.setattr(mod, "merge_topgrade_config", lambda *_args, **_kwargs: merged_override)
+    if stub_dump_toml:
+        monkeypatch.setattr(mod, "dump_toml", lambda _cfg: "[misc]\n")
 
     capture_file = tmp_path / "captured_env.json"
     stub_bin = tmp_path / "bin"
@@ -204,7 +214,43 @@ def test_upgrade_linux_does_not_set_homebrew_auto_updates_opt_out(
     assert captured == {"present": False, "value": None}
 
 
-def test_upgrade_darwin_respects_existing_homebrew_auto_updates_env(
+@pytest.mark.parametrize(
+    "overlay_toml",
+    [
+        '[brew]\ngreedy_cask = "false"\n',
+        '[brew]\ngreedy_cask = "0"\n',
+        '[brew]\ngreedy_cask = "true"\n',
+        "[brew]\ngreedy_cask = 1\n",
+        "[brew]\ngreedy_cask = 0\n",
+        'brew = "bad"\n',
+        "[brew]\ngreedy_cask = false\n",
+    ],
+    ids=[
+        "str_false",
+        "str_zero",
+        "str_true",
+        "int_one",
+        "int_zero",
+        "non_dict_brew",
+        "bool_false",
+    ],
+)
+def test_upgrade_darwin_non_bool_or_false_greedy_cask_fails_closed(
+    tmp_path: Path,
+    monkeypatch,
+    overlay_toml: str,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        overlay_toml=overlay_toml,
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+def test_upgrade_darwin_greedy_cask_none_fails_closed(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -212,10 +258,46 @@ def test_upgrade_darwin_respects_existing_homebrew_auto_updates_env(
         tmp_path,
         monkeypatch,
         system_name="Darwin",
-        preset_env="0",
+        merged_override={
+            "misc": {"disable": ["skills", "antigravity_cli", "claude_code"]},
+            "brew": {"greedy_cask": None},
+        },
+        stub_dump_toml=True,
     )
     assert rc == 0
-    assert captured == {"present": True, "value": "0"}
+    assert captured == {"present": True, "value": "1"}
+
+
+def test_upgrade_darwin_missing_brew_table_fails_closed(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        merged_override={
+            "misc": {"disable": ["skills", "antigravity_cli", "claude_code"]},
+        },
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+@pytest.mark.parametrize("preset_env", ["0", ""], ids=["zero", "empty"])
+def test_upgrade_darwin_respects_existing_homebrew_auto_updates_env(
+    tmp_path: Path,
+    monkeypatch,
+    preset_env: str,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        preset_env=preset_env,
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": preset_env}
 
 
 def test_upgrade_topgrade_persists_full_log_and_keeps_stdout_summary(tmp_path: Path, monkeypatch) -> None:
