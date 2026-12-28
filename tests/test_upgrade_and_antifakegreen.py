@@ -9,6 +9,9 @@ import importlib.util
 import json
 import threading
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 KIT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -81,6 +84,220 @@ def test_merge_topgrade_preserves_base_disables_and_layers_profile_overlay(tmp_p
         "firmware",
         "certbot",
     }.issubset(set(disabled_list))
+
+
+def test_merge_topgrade_mac_primary_disables_brew_cask_without_losing_base_or_formula(
+    tmp_path: Path,
+) -> None:
+    mod = _load_harness_module()
+    base = KIT_ROOT / "configs" / "topgrade.base.toml"
+    profile_tg = tmp_path / "topgrade.mac-primary.toml"
+    profile_tg.write_text(
+        '[misc]\ndisable = ["brew_cask", "skills"]\n',
+        encoding="utf-8",
+    )
+
+    merged = mod.merge_topgrade_config(base, None, extra_paths=[profile_tg])
+    disabled_list = merged["misc"]["disable"]
+    assert len(disabled_list) == len(set(disabled_list))
+    assert "brew_cask" in disabled_list
+    assert "brew_formula" not in disabled_list
+    assert {
+        "skills",
+        "antigravity_cli",
+        "claude_code",
+        "containers",
+        "self_update",
+        "system",
+    }.issubset(set(disabled_list))
+
+
+def _run_topgrade_env_capture(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    system_name: str,
+    overlay_toml: str | None = None,
+    preset_env: str | None = None,
+    merged_override: dict[str, Any] | None = None,
+    stub_dump_toml: bool = False,
+) -> tuple[int, dict, dict]:
+    mod = _load_harness_module()
+    sb = _setup_clean_sandbox(tmp_path, monkeypatch)
+    monkeypatch.setenv("HARNESS_KIT_DIR", str(KIT_ROOT))
+    monkeypatch.setattr(mod.platform, "system", lambda: system_name)
+    monkeypatch.setattr(
+        mod,
+        "_check_core_tools",
+        lambda _plat, _prof, *, strict: {"name": "core_tools", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_path_shadow",
+        lambda _home: {"name": "path_shadow", "status": "PASS", "summary": "ok"},
+    )
+    monkeypatch.delenv("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS", raising=False)
+    if preset_env is not None:
+        monkeypatch.setenv("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS", preset_env)
+
+    if overlay_toml is not None:
+        overlay_cfg_dir = sb["overlay"] / "configs"
+        overlay_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (overlay_cfg_dir / "topgrade.overlay.toml").write_text(overlay_toml, encoding="utf-8")
+
+    if merged_override is not None:
+        monkeypatch.setattr(mod, "merge_topgrade_config", lambda *_args, **_kwargs: merged_override)
+    if stub_dump_toml:
+        monkeypatch.setattr(mod, "dump_toml", lambda _cfg: "[misc]\n")
+
+    capture_file = tmp_path / "captured_env.json"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_tg = stub_bin / "topgrade"
+    stub_tg.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib\n"
+        f"pathlib.Path({str(capture_file)!r}).write_text(\n"
+        "    json.dumps({\n"
+        "        'present': 'HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS' in os.environ,\n"
+        "        'value': os.environ.get('HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS'),\n"
+        "    }),\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    stub_tg.chmod(0o755)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: str(stub_tg) if name == "topgrade" else None)
+
+    rc, payload = mod.run_upgrade(dry_run=True, skip_topgrade=False)
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    return rc, payload, captured
+
+
+def test_upgrade_darwin_non_greedy_sets_homebrew_auto_updates_opt_out(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+def test_upgrade_darwin_greedy_cask_true_does_not_force_auto_updates_opt_out(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        overlay_toml="[brew]\ngreedy_cask = true\n",
+    )
+    assert rc == 0
+    assert captured == {"present": False, "value": None}
+
+
+def test_upgrade_linux_does_not_set_homebrew_auto_updates_opt_out(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Linux",
+    )
+    assert rc == 0
+    assert captured == {"present": False, "value": None}
+
+
+@pytest.mark.parametrize(
+    "overlay_toml",
+    [
+        '[brew]\ngreedy_cask = "false"\n',
+        '[brew]\ngreedy_cask = "0"\n',
+        '[brew]\ngreedy_cask = "true"\n',
+        "[brew]\ngreedy_cask = 1\n",
+        "[brew]\ngreedy_cask = 0\n",
+        'brew = "bad"\n',
+        "[brew]\ngreedy_cask = false\n",
+    ],
+    ids=[
+        "str_false",
+        "str_zero",
+        "str_true",
+        "int_one",
+        "int_zero",
+        "non_dict_brew",
+        "bool_false",
+    ],
+)
+def test_upgrade_darwin_non_bool_or_false_greedy_cask_fails_closed(
+    tmp_path: Path,
+    monkeypatch,
+    overlay_toml: str,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        overlay_toml=overlay_toml,
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+def test_upgrade_darwin_greedy_cask_none_fails_closed(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        merged_override={
+            "misc": {"disable": ["skills", "antigravity_cli", "claude_code"]},
+            "brew": {"greedy_cask": None},
+        },
+        stub_dump_toml=True,
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+def test_upgrade_darwin_missing_brew_table_fails_closed(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        merged_override={
+            "misc": {"disable": ["skills", "antigravity_cli", "claude_code"]},
+        },
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": "1"}
+
+
+@pytest.mark.parametrize("preset_env", ["0", ""], ids=["zero", "empty"])
+def test_upgrade_darwin_respects_existing_homebrew_auto_updates_env(
+    tmp_path: Path,
+    monkeypatch,
+    preset_env: str,
+) -> None:
+    rc, _payload, captured = _run_topgrade_env_capture(
+        tmp_path,
+        monkeypatch,
+        system_name="Darwin",
+        preset_env=preset_env,
+    )
+    assert rc == 0
+    assert captured == {"present": True, "value": preset_env}
 
 
 def test_upgrade_topgrade_persists_full_log_and_keeps_stdout_summary(tmp_path: Path, monkeypatch) -> None:
