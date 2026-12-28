@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security
+- Execute configured patched CLI and 1Password token-helper commands as
+  explicit argv lists, preventing shell metacharacters from spawning injected
+  commands. Added deterministic marker-file regression tests and verification
+  mapping for the RED-to-GREEN proof.
+
 ## [2026-12-28] - 2026-12-28
 
 ### Improvements

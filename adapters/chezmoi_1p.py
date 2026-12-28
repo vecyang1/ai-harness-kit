@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -134,14 +135,20 @@ def _resolve_op_token(config: dict[str, Any]) -> tuple[str | None, str]:
             # when explicitly configured via op_token_cmd.
             token_cmd = str(op_cfg.get("op_token_cmd", "")).strip()
             if token_cmd:
-                proc = subprocess.run(
-                    token_cmd,
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=20,
-                )
+                try:
+                    argv = shlex.split(token_cmd)
+                    if not argv:
+                        return None, "none"
+                    proc = subprocess.run(
+                        argv,
+                        shell=False,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=20,
+                    )
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    return None, "none"
                 if proc.returncode == 0 and proc.stdout.strip():
                     return proc.stdout.strip(), "op_token_cmd"
 

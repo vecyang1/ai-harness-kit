@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 
-from adapters.chezmoi_1p import TOKEN_ENV_KEY, apply_chezmoi
+from adapters.chezmoi_1p import TOKEN_ENV_KEY, _resolve_op_token, apply_chezmoi
 from adapters.claude_app_mirror import mirror_claude_app
 from adapters.gh_dmg import parse_checksum_for_asset, sync_gh_dmg_apps
-from adapters.patched_cli import run_patched_clis
+from adapters.patched_cli import _default_cmd_runner, run_patched_clis
 from adapters.skills_sync import sync_skills
 
 
@@ -187,6 +188,42 @@ rollback_cmd = "rollback"
     assert res["status"] == "failed"
     assert res["items"][0]["rolled_back"] is True
     assert res["items"][0]["failed_stage"] == "check"
+
+
+def test_patched_cli_runner_does_not_execute_shell_metacharacters(tmp_path: Path) -> None:
+    marker = tmp_path / "patched-cli-shell-pwned"
+
+    rc, output = _default_cmd_runner(
+        f'{sys.executable} -c \'print("safe")\' ; touch {marker}',
+        5,
+    )
+
+    assert rc == 0
+    assert output == "safe"
+    assert not marker.exists()
+
+
+def test_chezmoi_token_command_does_not_execute_shell_metacharacters(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv(TOKEN_ENV_KEY, raising=False)
+    marker = tmp_path / "chezmoi-shell-pwned"
+    helper = tmp_path / "token-helper"
+    helper.write_text("#!/bin/sh\n", encoding="utf-8")
+    helper.chmod(0o755)
+
+    token, source = _resolve_op_token(
+        {
+            "onepassword": {
+                "op_env_helper": str(helper),
+                "op_token_cmd": f'{sys.executable} -c \'print("token")\' ; touch {marker}',
+            }
+        }
+    )
+
+    assert token == "token"
+    assert source == "op_token_cmd"
+    assert not marker.exists()
 
 
 def test_chezmoi_1p_injects_token_only_in_child_and_redacts_output(tmp_path: Path, monkeypatch) -> None:
